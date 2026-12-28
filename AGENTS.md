@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS plugin_emergency_fund.config (
   lookback_months INTEGER DEFAULT 6,             -- months of expense history to analyze
   calculation_method VARCHAR DEFAULT 'mean',     -- mean, median, or trimmed
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  currency VARCHAR                               -- see below (migration 4)
 )
 
 -- Historical snapshots for tracking progress
@@ -52,6 +53,15 @@ CREATE TABLE IF NOT EXISTS plugin_emergency_fund.snapshots (
   UNIQUE(snapshot_date)
 )
 ```
+
+## Currencies
+
+Accounts can have different currencies, and there are no exchange rates. So the view shows
+one currency at a time, with a switch that's only there if there are several
+(`src/currencies.ts`, `src/CurrencyTabs.svelte`). Each
+has a fund of its own, so a row in `config`. `currency` is NULL as long as there's only one. When a second one shows up, every row without
+one gets the one of the accounts in the fund, or
+else the usual one, from Settings.
 
 ## How It Works
 
