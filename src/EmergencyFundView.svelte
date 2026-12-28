@@ -7,6 +7,8 @@
     RunwayData,
     FundAllocation,
   } from "./types";
+  import CurrencyTabs from "./CurrencyTabs.svelte";
+  import { currencyOfAccounts, loadCurrencies } from "./currencies";
 
   interface Props {
     sdk: PluginSDK;
@@ -15,6 +17,13 @@
 
   // State
   let isLoading = $state(true);
+  // Each currency has a fund of its own, for what's spent in it. Everything below is
+  // about the one that's shown.
+  let currencies = $state<string[]>([]);
+  let chosenCurrency = $state<string | null>(null);
+  let currency = $derived(currencies.find(c => c === chosenCurrency) ?? currencies[0]);
+  // Only needed if there are several
+  let ownCurrency = $derived(currencies.length > 1 ? currency : null);
   let config = $state<EmergencyFundConfig | null>(null);
   let accounts = $state<Account[]>([]);
   let availableTags = $state<string[]>([]);
@@ -52,16 +61,10 @@
     });
 
     // Tables are created by migrations in index.ts - just load data
-    await loadAccounts();
+    const settings = await sdk.settings.get<{ currency?: string }>();
+    if (settings.currency) chosenCurrency = settings.currency;
     await loadAvailableTags();
-    await loadConfig();
-
-    // Auto-create default config if none exists
-    if (!config) {
-      await createDefaultConfig();
-    }
-
-    await calculateRunway();
+    await loadData();
     isLoading = false;
     containerEl?.focus();
   });
@@ -69,6 +72,28 @@
   onDestroy(() => {
     if (unsubscribe) unsubscribe();
   });
+
+  async function chooseCurrency(chosen: string) {
+    chosenCurrency = chosen;
+    await loadData();
+    await sdk.settings.set({ currency: chosen });
+  }
+
+  async function findCurrencies() {
+    try {
+      currencies = await loadCurrencies(sdk, "accounts", ["plugin_emergency_fund.config"], async () => {
+        // The one there is already is about the accounts that are in it.
+        await loadConfig();
+        const ids = [...(config?.fund_allocations ?? []).map(f => f.account_id), ...(config?.expense_account_ids ?? [])];
+        const saved = await currencyOfAccounts(sdk, ids);
+        if (saved) {
+          await sdk.execute("UPDATE plugin_emergency_fund.config SET currency = ? WHERE currency IS NULL", [saved]);
+        }
+      });
+    } catch (e) {
+      console.error("Failed to load currencies:", e);
+    }
+  }
 
   // Data loading
   async function loadAccounts() {
@@ -87,8 +112,9 @@
           FROM sys_balance_snapshots
           ORDER BY account_id, snapshot_time DESC
         ) latest ON a.account_id = latest.account_id
+        ${ownCurrency ? "WHERE a.currency = ?" : ""}
         ORDER BY a.name
-      `);
+      `, ownCurrency ? [ownCurrency] : []);
       accounts = rows.map((r: any) => ({
         account_id: r[0],
         account_name: r[1],
@@ -126,8 +152,10 @@
                fund_allocations, expense_account_ids, excluded_tags,
                lookback_months, calculation_method, created_at, updated_at
         FROM plugin_emergency_fund.config
+        ${ownCurrency ? "WHERE currency = ?" : ""}
         LIMIT 1
-      `);
+      `, ownCurrency ? [ownCurrency] : []);
+      if (rows.length === 0) config = null;
       if (rows.length > 0) {
         const r = rows[0];
 
@@ -173,20 +201,35 @@
   }
 
   async function loadData() {
+    await findCurrencies();
     await loadAccounts();
     await loadConfig();
-    if (config) {
-      await calculateRunway();
+    // Auto-create default config if none exists
+    if (!config && !isSaving) {
+      await createDefaultConfig();
     }
+    await calculateRunway();
+  }
+
+  // Those in another currency can't be added to this fund.
+  function fundAllocations(): FundAllocation[] {
+    return (config?.fund_allocations ?? []).filter(f => accounts.some(a => a.account_id === f.account_id));
+  }
+
+  // Use all accounts if none specified
+  function expenseAccounts(): string[] {
+    const all = accounts.map(a => a.account_id);
+    const chosen = (config?.expense_account_ids ?? []).filter(id => all.includes(id));
+    return chosen.length > 0 ? chosen : all;
   }
 
   async function createDefaultConfig() {
     try {
       await sdk.execute(`
         INSERT INTO plugin_emergency_fund.config
-          (target_months, fund_allocations, expense_account_ids, excluded_tags, lookback_months, calculation_method)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `, [6, '[]', '[]', '[]', 6, 'mean']);
+          (target_months, fund_allocations, expense_account_ids, excluded_tags, lookback_months, calculation_method, currency)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `, [6, '[]', '[]', '[]', 6, 'mean', ownCurrency]);
       await loadConfig();
     } catch (e) {
       console.error("Failed to create default config:", e);
@@ -230,13 +273,11 @@
 
     try {
       // Get fund balance from allocations
-      const fundBalance = await calculateFundBalanceFromAllocations(config.fund_allocations || []);
+      const fundBalance = await calculateFundBalanceFromAllocations(fundAllocations());
 
       // Get monthly expenses (use all accounts if none specified)
       let monthlyExpenses = 0;
-      const expenseAccountIds = config.expense_account_ids.length > 0
-        ? config.expense_account_ids
-        : accounts.map(a => a.account_id);
+      const expenseAccountIds = expenseAccounts();
 
       if (expenseAccountIds.length > 0) {
         const params: (string | number)[] = [];
@@ -335,10 +376,7 @@
       return;
     }
 
-    // Use all accounts if none specified
-    const expenseAccountIds = config.expense_account_ids.length > 0
-      ? config.expense_account_ids
-      : accounts.map(a => a.account_id);
+    const expenseAccountIds = expenseAccounts();
 
     if (expenseAccountIds.length === 0) {
       expenseBreakdown = [];
@@ -447,15 +485,16 @@
       } else {
         await sdk.execute(`
           INSERT INTO plugin_emergency_fund.config
-            (target_months, fund_allocations, expense_account_ids, excluded_tags, lookback_months, calculation_method)
-          VALUES (?, ?, ?, ?, ?, ?)
+            (target_months, fund_allocations, expense_account_ids, excluded_tags, lookback_months, calculation_method, currency)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
         `, [
           formTargetMonths,
           allocationsJson,
           expenseAccountsJson,
           excludedTagsJson,
           lookbackMonths,
-          calcMethod
+          calcMethod,
+          ownCurrency
         ]);
       }
 
@@ -508,7 +547,7 @@
 
   // Formatting
   function formatCurrency(amount: number): string {
-    return sdk.currency.format(amount);
+    return sdk.currency.format(amount, currency);
   }
 
   function formatDate(dateStr: string): string {
@@ -523,7 +562,7 @@
   function viewSQL() {
     if (!config) return;
 
-    const accountFilter = config.expense_account_ids.map((id) => `'${id}'`).join(",");
+    const accountFilter = expenseAccounts().map((id) => `'${id}'`).join(",");
     let tagFilter = "";
     if (config.excluded_tags.length > 0) {
       const tagConditions = config.excluded_tags
@@ -611,6 +650,8 @@ ORDER BY month DESC`;
   {:else}
     <!-- Calculator View -->
     <div class="calculator-view">
+      <CurrencyTabs {currencies} current={currency} onchoose={chooseCurrency} />
+
       <!-- Hero -->
       <div class="calc-hero" style="--status-color: {statusColor}">
         <span class="status-badge">{statusIcon}</span>
@@ -696,7 +737,7 @@ ORDER BY month DESC`;
                       }}
                     >
                       <option value="percentage">%</option>
-                      <option value="fixed">$</option>
+                      <option value="fixed">{sdk.currency.getSymbol(currency)}</option>
                     </select>
                   </div>
                 {/if}

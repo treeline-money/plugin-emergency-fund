@@ -41,6 +41,12 @@ const migrations: PluginMigration[] = [
     name: "add_target_months_override_column",
     up: `ALTER TABLE plugin_emergency_fund.config ADD COLUMN IF NOT EXISTS target_months_override BOOLEAN DEFAULT false`,
   },
+  {
+    version: 4,
+    name: "add_currency",
+    // There's a fund for each currency. Empty as long as there's only one.
+    up: `ALTER TABLE plugin_emergency_fund.config ADD COLUMN IF NOT EXISTS currency VARCHAR`,
+  },
 ];
 
 export const plugin: Plugin = {
