@@ -1,7 +1,7 @@
 {
   "id": "emergency-fund",
   "name": "Emergency Fund",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Track emergency fund runway based on your actual expenses",
   "author": "Treeline",
   "icon": "shield",
