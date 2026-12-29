@@ -680,7 +680,9 @@ ORDER BY month DESC`;
           </div>
         </div>
 
-        {#if runwayData.remainingToTarget > 0}
+        {#if runwayData.monthlyExpenses <= 0}
+          <span class="target-gap">There are no expenses to compare with yet</span>
+        {:else if runwayData.remainingToTarget > 0}
           <span class="target-gap">{formatCurrency(runwayData.remainingToTarget)} to go</span>
         {:else}
           <span class="target-met">Target reached!</span>
