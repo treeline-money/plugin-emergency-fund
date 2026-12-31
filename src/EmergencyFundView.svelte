@@ -44,12 +44,37 @@
 
   // Save guard to prevent race conditions
   let isSaving = $state(false);
+  let changedWhileSaving = false;
 
-  // Helper to compute lookback date (avoids ICU extension dependency)
-  function getLookbackDate(months: number): string {
-    const date = new Date();
-    date.setMonth(date.getMonth() - months);
-    return date.toISOString().split('T')[0];
+  // The months that are compared. Only whole ones: the first days of this month say
+  // little about what a month costs.
+  let period = $state<{ from: string; to: string; months: number } | null>(null);
+  let periodLabel = $derived.by(() => {
+    if (!period) return "";
+    const name = (day: string) => new Date(`${day}T00:00:00`).toLocaleDateString("en-US", { month: "short", year: "numeric" });
+    const last = firstOfMonth(-1, new Date(`${period.to}T00:00:00`));
+    return period.months === 1 ? name(period.from) : `${name(period.from)} – ${name(last)}`;
+  });
+
+  // Days are written here, because DuckDB needs the ICU extension for today's date
+  function firstOfMonth(offset: number, from = new Date()): string {
+    const day = new Date(from.getFullYear(), from.getMonth() + offset, 1);
+    return `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-01`;
+  }
+
+  async function findPeriod(accountIds: string[], months: number): Promise<{ from: string; to: string; months: number }> {
+    const thisMonth = firstOfMonth(0);
+    const rows = accountIds.length === 0 ? [] : await sdk.query<any>(
+      `SELECT MIN(transaction_date)::VARCHAR FROM transactions WHERE account_id IN (${accountIds.map(() => "?").join(",")})`,
+      accountIds,
+    );
+    const oldest = (rows[0]?.[0] as string | null)?.slice(0, 7);
+    // Somebody who just started doesn't have that many. This month is better than nothing.
+    for (let back = months; back > 0; back--) {
+      const from = firstOfMonth(-back);
+      if (oldest && oldest <= from.slice(0, 7)) return { from, to: thisMonth, months: back };
+    }
+    return { from: thisMonth, to: firstOfMonth(1), months: 1 };
   }
 
   // Lifecycle
@@ -102,7 +127,7 @@
       const rows = await sdk.query<any>(`
         SELECT DISTINCT
           a.account_id,
-          COALESCE(a.nickname, a.name) as account_name,
+          COALESCE(NULLIF(a.nickname, ''), a.name) as account_name,
           a.account_type,
           COALESCE(latest.balance, a.balance, 0) as balance,
           a.institution_name
@@ -267,6 +292,10 @@
     return fundBalance;
   }
 
+  function lookbackMonths(): number {
+    return Math.max(1, Math.min(120, Math.floor(Number(config?.lookback_months) || 6)));
+  }
+
   // Calculate runway
   async function calculateRunway() {
     if (!config) return;
@@ -291,7 +320,7 @@
 
         const conditions: string[] = [];
         if (regularExcludedTags.length > 0) {
-          const tagConditions = regularExcludedTags.map(() => 'list_contains(tags, ?)').join(" OR ");
+          const tagConditions = regularExcludedTags.map(() => 'COALESCE(list_contains(tags, ?), false)').join(" OR ");
           conditions.push(`(${tagConditions})`);
           params.push(...regularExcludedTags);
         }
@@ -302,30 +331,34 @@
           tagFilter = `AND NOT (${conditions.join(' OR ')})`;
         }
 
-        // Validate lookback_months is a safe integer
-        const lookbackMonths = Math.max(1, Math.min(120, Math.floor(Number(config.lookback_months) || 6)));
-
         const calcMethod = config.calculation_method === "median"
           ? "MEDIAN(total)"
           : config.calculation_method === "trimmed_mean"
           ? "AVG(total) FILTER (WHERE total BETWEEN (SELECT quantile_cont(total, 0.1) FROM monthly_totals) AND (SELECT quantile_cont(total, 0.9) FROM monthly_totals))"
           : "AVG(total)";
 
-        // Compute lookback date in JS to avoid ICU extension dependency
-        const lookbackDate = getLookbackDate(lookbackMonths);
-        params.push(lookbackDate);
+        period = await findPeriod(expenseAccountIds, lookbackMonths());
+        params.push(period.from, period.to);
+        const { from, months } = period;
+        const everyMonth = Array.from({ length: months }, (_, i) => `('${firstOfMonth(i, new Date(`${from}T00:00:00`))}'::DATE)`);
 
         const expenseQuery = `
-          WITH monthly_totals AS (
+          WITH spent AS (
             SELECT
-              DATE_TRUNC('month', transaction_date) AS month,
+              DATE_TRUNC('month', transaction_date)::DATE AS month,
               SUM(ABS(amount)) AS total
             FROM transactions
             WHERE amount < 0
               AND account_id IN (${accountPlaceholders})
               ${tagFilter}
-              AND transaction_date >= ?::DATE
+              AND transaction_date >= ?::DATE AND transaction_date < ?::DATE
             GROUP BY month
+          ),
+          monthly_totals AS (
+            -- A month without expenses counts too
+            SELECT COALESCE(s.total, 0) AS total
+            FROM (VALUES ${everyMonth.join(", ")}) m(month)
+            LEFT JOIN spent s USING (month)
           )
           SELECT ${calcMethod} AS monthly_avg
           FROM monthly_totals
@@ -388,12 +421,9 @@
       const accountPlaceholders = expenseAccountIds.map(() => '?').join(',');
       params.push(...expenseAccountIds);
 
-      // Validate lookback_months is a safe integer
-      const lookbackMonths = Math.max(1, Math.min(120, Math.floor(Number(config.lookback_months) || 6)));
-
-      // Compute lookback date in JS to avoid ICU extension dependency
-      const lookbackDate = getLookbackDate(lookbackMonths);
-      params.push(lookbackDate);
+      // The same months as above
+      const { from, to, months } = period ?? await findPeriod(expenseAccountIds, lookbackMonths());
+      params.push(from, to);
 
       // Show ALL tags in breakdown including untagged transactions
       // Use special prefix __system__ to distinguish from user tags
@@ -407,7 +437,7 @@
           FROM transactions
           WHERE amount < 0
             AND account_id IN (${accountPlaceholders})
-            AND transaction_date >= ?::DATE
+            AND transaction_date >= ?::DATE AND transaction_date < ?::DATE
         ),
         tagged_expenses AS (
           -- Tagged transactions: one row per tag
@@ -425,7 +455,7 @@
         )
         SELECT
           tag,
-          ROUND(SUM(amount) / ${lookbackMonths}, 2) AS monthly_avg,
+          ROUND(SUM(amount) / ${months}, 2) AS monthly_avg,
           ROUND(SUM(amount) / NULLIF((SELECT grand_total FROM totals), 0) * 100, 1) AS pct,
           MAX(CASE WHEN is_system THEN 1 ELSE 0 END) AS is_system
         FROM tagged_expenses
@@ -446,9 +476,13 @@
 
   // Save config
   async function saveConfig() {
-    // Prevent overlapping saves
-    if (isSaving) return;
+    // One at a time. What's chosen in the meantime is saved after that.
+    if (isSaving) {
+      changedWhileSaving = true;
+      return;
+    }
     isSaving = true;
+    changedWhileSaving = false;
 
     try {
       const allocationsJson = JSON.stringify(formFundAllocations);
@@ -500,6 +534,7 @@
 
       // Reset save guard before loading so loadConfig isn't blocked
       isSaving = false;
+      if (changedWhileSaving) return await saveConfig();
       await loadConfig();
       await calculateRunway();
     } catch (e) {
@@ -562,17 +597,19 @@
   function viewSQL() {
     if (!config) return;
 
-    const accountFilter = expenseAccounts().map((id) => `'${id}'`).join(",");
+    if (!period) return;
+
+    const quoted = (text: string) => `'${text.replace(/'/g, "''")}'`;
+    const accountFilter = expenseAccounts().map(quoted).join(",");
     let tagFilter = "";
     if (config.excluded_tags.length > 0) {
       const tagConditions = config.excluded_tags
-        .map((tag) => `list_contains(tags, '${tag}')`)
+        .map((tag) => tag === "__system__untagged"
+          ? "tags IS NULL OR LEN(tags) = 0"
+          : `COALESCE(list_contains(tags, ${quoted(tag)}), false)`)
         .join(" OR ");
       tagFilter = `AND NOT (${tagConditions})`;
     }
-
-    // Use a literal date instead of CURRENT_DATE to avoid ICU extension dependency
-    const lookbackDate = getLookbackDate(config.lookback_months);
 
     const sql = `-- Emergency Fund Expense Calculation
 WITH monthly_totals AS (
@@ -583,13 +620,13 @@ WITH monthly_totals AS (
   WHERE amount < 0
     AND account_id IN (${accountFilter || "''"})
     ${tagFilter}
-    AND transaction_date >= '${lookbackDate}'
+    AND transaction_date >= '${period.from}' AND transaction_date < '${period.to}'
   GROUP BY month
 )
 SELECT
   month,
   total,
-  AVG(total) OVER () as avg_monthly
+  SUM(total) OVER () / ${period.months} as avg_monthly
 FROM monthly_totals
 ORDER BY month DESC`;
 
@@ -598,6 +635,8 @@ ORDER BY month DESC`;
 
   // Keyboard navigation
   function handleKeyDown(e: KeyboardEvent) {
+    if (e.metaKey || e.ctrlKey || e.altKey) return; // Those belong to the app
+    if ((e.target as HTMLElement).matches("input:not([type=checkbox]), select")) return;
     switch (e.key) {
       case "r":
         e.preventDefault();
@@ -646,6 +685,11 @@ ORDER BY month DESC`;
     <div class="loading">
       <div class="spinner"></div>
       <span>Loading emergency fund data...</span>
+    </div>
+  {:else if !runwayData}
+    <div class="loading">
+      <span>Your emergency fund couldn't be calculated.</span>
+      <button class="retry" onclick={() => loadData()}>Try again</button>
     </div>
   {:else}
     <!-- Calculator View -->
@@ -779,6 +823,7 @@ ORDER BY month DESC`;
               <option value="median">Median</option>
               <option value="trimmed_mean">Trimmed Avg</option>
             </select>
+            <span class="calc-period">{periodLabel}</span>
           </div>
           <div class="panel-list">
             {#each expenseBreakdown as item}
@@ -820,6 +865,24 @@ ORDER BY month DESC`;
 </div>
 
 <style>
+  .calc-period {
+    align-self: center;
+    margin-left: auto;
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .retry {
+    padding: 6px 14px;
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border-primary);
+    border-radius: 4px;
+    color: var(--text-primary);
+    font-family: inherit;
+    cursor: pointer;
+  }
+
   .emergency-fund-view {
     height: 100%;
     display: flex;
@@ -881,7 +944,7 @@ ORDER BY month DESC`;
     top: 2px;
     width: 5px;
     height: 9px;
-    border: solid white;
+    border: solid var(--on-accent, white);
     border-width: 0 2px 2px 0;
     transform: rotate(45deg);
   }
@@ -889,7 +952,7 @@ ORDER BY month DESC`;
   input[type="checkbox"]:focus {
     outline: none;
     border-color: var(--accent-primary);
-    box-shadow: 0 0 0 2px rgba(88, 166, 255, 0.25);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-primary) 25%, transparent);
   }
 
   input[type="checkbox"]:hover:not(:checked):not(:disabled) {
@@ -1336,7 +1399,7 @@ ORDER BY month DESC`;
 
   .btn.primary {
     background: var(--accent-primary);
-    color: white;
+    color: var(--on-accent, white);
   }
 
   .btn.primary:hover {
