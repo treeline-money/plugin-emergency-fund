@@ -7,7 +7,7 @@ A [Treeline](https://github.com/treeline-money/treeline) plugin to track your em
 - **Runway calculation**: See how many months your emergency fund would last based on real expenses
 - **Link to Savings Goal**: Optionally link to a goal from the Savings Goals plugin
 - **Expense analysis**: View breakdown of spending by category/tag
-- **Configurable lookback**: Analyze 3, 6, or 12 months of expense history
+- **Configurable lookback**: Analyze the last 3, 6, or 12 whole months of expense history
 - **Calculation methods**: Choose mean, median, or trimmed mean for more accurate estimates
 - **Tag exclusions**: Exclude one-time or irregular expenses (like "vacation") from calculations
 - **Fund allocations**: Specify which accounts and what portion constitute your emergency fund
