@@ -47,14 +47,6 @@ const migrations: PluginMigration[] = [
     // There's a fund for each currency. Empty as long as there's only one.
     up: `ALTER TABLE plugin_emergency_fund.config ADD COLUMN IF NOT EXISTS currency VARCHAR`,
   },
-  {
-    version: 5,
-    name: "transfers_arent_expenses",
-    // They can be counted again in the list of expenses, like a tag.
-    up: `UPDATE plugin_emergency_fund.config
-      SET excluded_tags = to_json(list_append(COALESCE(from_json(excluded_tags, '["VARCHAR"]'), []), '__system__transfers'))
-      WHERE NOT COALESCE(list_contains(from_json(excluded_tags, '["VARCHAR"]'), '__system__transfers'), false)`,
-  },
 ];
 
 export const plugin: Plugin = {

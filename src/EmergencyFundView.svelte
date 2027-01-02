@@ -28,7 +28,7 @@
   let accounts = $state<Account[]>([]);
   let availableTags = $state<string[]>([]);
   let runwayData = $state<RunwayData | null>(null);
-  let expenseBreakdown = $state<{ tag: string; amount: number; percent: number | null; isSystem?: boolean }[]>([]);
+  let expenseBreakdown = $state<{ tag: string; amount: number; percent: number; isSystem?: boolean }[]>([]);
 
 
   // Settings form state
@@ -254,7 +254,7 @@
         INSERT INTO plugin_emergency_fund.config
           (target_months, fund_allocations, expense_account_ids, excluded_tags, lookback_months, calculation_method, currency)
         VALUES (?, ?, ?, ?, ?, ?, ?)
-      `, [6, '[]', '[]', JSON.stringify([TRANSFERS]), 6, 'mean', ownCurrency]);
+      `, [6, '[]', '[]', '[]', 6, 'mean', ownCurrency]);
       await loadConfig();
     } catch (e) {
       console.error("Failed to create default config:", e);
@@ -296,18 +296,6 @@
     return Math.max(1, Math.min(120, Math.floor(Number(config?.lookback_months) || 6)));
   }
 
-  // What only moves between their own accounts, such as paying a credit card: it leaves one and
-  // arrives in another within a few days. The purchases on the card are the expenses. If the
-  // other account isn't in Treeline, there's nothing that arrives, and it counts.
-  const TRANSFERS = '__system__transfers';
-  const MOVED = `
-          SELECT t.transaction_id
-          FROM transactions t
-          JOIN transactions o ON o.amount = -t.amount AND o.account_id <> t.account_id
-            AND o.currency IS NOT DISTINCT FROM t.currency
-          WHERE t.amount < 0
-            AND o.transaction_date BETWEEN t.transaction_date - INTERVAL 5 DAY AND t.transaction_date + INTERVAL 5 DAY`;
-
   // Calculate runway
   async function calculateRunway() {
     if (!config) return;
@@ -327,7 +315,7 @@
 
         // Build tag filter - handle both regular tags and system untagged
         let tagFilter = "";
-        const regularExcludedTags = config.excluded_tags.filter(t => t !== '__system__untagged' && t !== TRANSFERS);
+        const regularExcludedTags = config.excluded_tags.filter(t => t !== '__system__untagged');
         const excludeUntagged = config.excluded_tags.includes('__system__untagged');
 
         const conditions: string[] = [];
@@ -338,9 +326,6 @@
         }
         if (excludeUntagged) {
           conditions.push('(tags IS NULL OR LEN(tags) = 0)');
-        }
-        if (config.excluded_tags.includes(TRANSFERS)) {
-          conditions.push(`transaction_id IN (${MOVED})`);
         }
         if (conditions.length > 0) {
           tagFilter = `AND NOT (${conditions.join(' OR ')})`;
@@ -442,16 +427,12 @@
 
       // Show ALL tags in breakdown including untagged transactions
       // Use special prefix __system__ to distinguish from user tags
-      // Percentages are of all expenses, each counted once, also if it has several tags.
       const rows = await sdk.query<any>(`
-        WITH moved AS (${MOVED}
-        ),
-        base_expenses AS (
+        WITH base_expenses AS (
           SELECT
             transaction_id,
             ABS(amount) AS amount,
             CASE WHEN tags IS NULL OR LEN(tags) = 0 THEN TRUE ELSE FALSE END AS is_untagged,
-            transaction_id IN (SELECT transaction_id FROM moved) AS is_transfer,
             tags
           FROM transactions
           WHERE amount < 0
@@ -462,24 +443,21 @@
           -- Tagged transactions: one row per tag
           SELECT UNNEST(tags) AS tag, amount, FALSE AS is_system
           FROM base_expenses
-          WHERE NOT is_untagged AND NOT is_transfer
+          WHERE NOT is_untagged
           UNION ALL
           -- Untagged transactions: use special system identifier
           SELECT '__system__untagged' AS tag, amount, TRUE AS is_system
           FROM base_expenses
-          WHERE is_untagged AND NOT is_transfer
-          UNION ALL
-          SELECT '${TRANSFERS}' AS tag, amount, TRUE AS is_system
-          FROM base_expenses
-          WHERE is_transfer
+          WHERE is_untagged
         ),
         totals AS (
-          SELECT SUM(amount) as grand_total FROM base_expenses WHERE NOT is_transfer
+          -- Each expense once, also if it has several tags
+          SELECT SUM(amount) as grand_total FROM base_expenses
         )
         SELECT
           tag,
           ROUND(SUM(amount) / ${months}, 2) AS monthly_avg,
-          CASE WHEN tag <> '${TRANSFERS}' THEN ROUND(SUM(amount) / NULLIF((SELECT grand_total FROM totals), 0) * 100, 1) END AS pct,
+          ROUND(SUM(amount) / NULLIF((SELECT grand_total FROM totals), 0) * 100, 1) AS pct,
           MAX(CASE WHEN is_system THEN 1 ELSE 0 END) AS is_system
         FROM tagged_expenses
         GROUP BY tag
@@ -855,7 +833,7 @@ ORDER BY month DESC`;
           <div class="panel-list">
             {#each expenseBreakdown as item}
               {@const isExcluded = formExcludedTags.includes(item.tag)}
-              {@const displayTag = item.tag === TRANSFERS ? 'Transfers between your accounts' : item.isSystem ? 'No tag' : item.tag}
+              {@const displayTag = item.isSystem ? 'No tag' : item.tag}
               <div class="expense-row" class:excluded={isExcluded} class:system-row={item.isSystem}>
                 <label class="expense-row-main">
                   <input
@@ -877,7 +855,7 @@ ORDER BY month DESC`;
                     {/if}
                   </span>
                   <span class="expense-amount" class:excluded={isExcluded}>{formatCurrency(item.amount)}</span>
-                  <span class="expense-pct" class:excluded={isExcluded}>{item.percent === null ? '' : `${item.percent}%`}</span>
+                  <span class="expense-pct" class:excluded={isExcluded}>{item.percent}%</span>
                 </label>
               </div>
             {/each}
