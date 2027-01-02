@@ -100,6 +100,8 @@
 
   async function chooseCurrency(chosen: string) {
     chosenCurrency = chosen;
+    // What's chosen until the other fund is there would be saved in this one.
+    accounts = [];
     await loadData();
     await sdk.settings.set({ currency: chosen });
   }
@@ -121,7 +123,7 @@
   }
 
   // Data loading
-  async function loadAccounts() {
+  async function findAccounts(): Promise<typeof accounts> {
     try {
       // Get accounts with latest balance from snapshots (same pattern as goals plugin)
       const rows = await sdk.query<any>(`
@@ -140,7 +142,7 @@
         ${ownCurrency ? "WHERE a.currency = ?" : ""}
         ORDER BY a.name
       `, ownCurrency ? [ownCurrency] : []);
-      accounts = rows.map((r: any) => ({
+      return rows.map((r: any) => ({
         account_id: r[0],
         account_name: r[1],
         account_type: r[2],
@@ -149,7 +151,7 @@
       }));
     } catch (e) {
       console.error("Failed to load accounts:", e);
-      accounts = [];
+      return [];
     }
   }
 
@@ -227,12 +229,13 @@
 
   async function loadData() {
     await findCurrencies();
-    await loadAccounts();
+    const found = await findAccounts();
     await loadConfig();
     // Auto-create default config if none exists
     if (!config && !isSaving) {
       await createDefaultConfig();
     }
+    accounts = found;
     await calculateRunway();
   }
 
